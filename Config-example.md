@@ -77,7 +77,7 @@ Repoman config (`repoman-config.json`) example:
     "BitBucketServer": [
       {
         "ApiToken": "sekrit",
-        "Host": "https://bitbucket.corp.firstrepublic.com"
+        "Host": "https://bitbucket.corp.company.com"
       }
     ]
   }
