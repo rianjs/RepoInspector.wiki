@@ -60,26 +60,6 @@ Repoman config (`repoman-config.json`) example:
       "mainBranch": null,
       "description": "Mainzelliste is a web-based first-level pseudonymization service"
     }
-  ],
-  "ClientConfiguration": {
-    "GitHub": [
-      {
-        "ApiToken": "hodor",
-        "Host": "https://github.com"
-      }
-    ],
-    "BitBucketCloud": [
-      {
-        "ApiToken": null,
-        "Host": "https://bitbucket.org"
-      }
-    ],
-    "BitBucketServer": [
-      {
-        "ApiToken": "sekrit",
-        "Host": "https://bitbucket.corp.company.com"
-      }
-    ]
-  }
+  ]
 }
 ```
