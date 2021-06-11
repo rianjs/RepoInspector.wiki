@@ -1,3 +1,54 @@
+If your data is stored on a local Filesystem, you'll have to implement a filesystem-based data provider, which implements
+## Instructions
+1) You'll need to implement `IPullRequestCacheManager` and `IHistoricalAnalysisManager`. These are the abstractions that deal with saving and retrieving historical data. You could implement a local filesystem-based data provider, an object store (S3) based data provider, or you could stuff things into a relational database. It's up to you.
+1) Write a wrapper program around these abstraction. Could be a loop service, could be a script.
+
+
+### Filesystem-based example
+#### IFilesystem + implementation
+I do this so it can be mocked for testing.
+
+```csharp
+using System.IO;
+using System.Threading.Tasks;
+
+namespace RepoRunner
+{
+    public interface IFilesystem
+    {
+        Task<string> FileReadAllTextAsync(string path);
+        Task FileWriteAllTextAsync(string path, string contents);
+        string[] DirectoryGetFiles(string parent, string searchPattern);
+        DirectoryInfo DirectoryCreateDirectory(string path);
+    }
+}
+```
+
+```csharp
+using System.IO;
+using System.Threading.Tasks;
+
+namespace RepoRunner
+{
+    public class Filesystem : IFilesystem
+    {
+        public Task<string> FileReadAllTextAsync(string path)
+            => File.ReadAllTextAsync(path);
+
+        public Task FileWriteAllTextAsync(string path, string contents)
+            => File.WriteAllTextAsync(path, contents);
+
+        public string[] DirectoryGetFiles(string parent, string searchPattern)
+            => Directory.GetFiles(parent, searchPattern);
+
+        public DirectoryInfo DirectoryCreateDirectory(string path)
+            => Directory.CreateDirectory(path);
+    }
+}
+```
+
+#### A loop daemon
+
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -8,6 +59,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Threading;
 using System.Threading.Tasks;
+using Markdig;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -15,20 +67,22 @@ using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Serialization;
-using RepoMan.Analysis;
-using RepoMan.Analysis.ApprovalAnalyzers;
-using RepoMan.Analysis.Normalization;
-using RepoMan.Analysis.Scoring;
-using RepoMan.IO;
-using RepoMan.Records;
-using RepoMan.Repository;
+using RepoInspector;
+using RepoInspector.Analysis;
+using RepoInspector.Analysis.ApprovalAnalyzers;
+using RepoInspector.Analysis.Normalization;
+using RepoInspector.Analysis.Scoring;
+using RepoInspector.Persistence;
+using RepoInspector.Records;
+using RepoInspector.Repository;
 
-namespace RepoMan.Runner
+namespace RepoRunner
 {
     class Program
     {
-        private static readonly string _configPath = Path.Combine(GetScratchDirectory(), "repoman-config.json");
         private static readonly string _scratchDir = GetScratchDirectory();
+        private static readonly string _scorerConfigPath = Path.Combine(_scratchDir, "scorer-config.json");
+        private static readonly string _watchedRepoPath = Path.Combine(_scratchDir, "watched-repos.json");
         private static readonly ILogger _logger = GetLogger<Program>();
         private static readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
@@ -43,7 +97,8 @@ namespace RepoMan.Runner
 
             var configuration = new ConfigurationBuilder()
                 .AddEnvironmentVariables()
-                .AddJsonFile(_configPath, optional: false, reloadOnChange: true)
+                .AddJsonFile(_scorerConfigPath, optional: false, reloadOnChange: true)
+                .AddJsonFile(_watchedRepoPath, optional: false, reloadOnChange: true)
                 .Build();
 
             var serviceCollection = new ServiceCollection()
@@ -75,12 +130,15 @@ namespace RepoMan.Runner
                 .AddSingleton<INormalizer, HtmlCommentStripper>()
                 .AddSingleton(sp => GetKnownScorers(
                     approvalAnalyzer: sp.GetRequiredService<GitHubApprovalAnalyzer>(),
-                    wc: sp.GetRequiredService<IWordCounter>()))
+                    wc: sp.GetRequiredService<IWordCounter>(),
+                    mdPipeline: sp.GetRequiredService<MarkdownPipeline>()))
                 .AddSingleton(sp => new ScorerConverter(sp.GetRequiredService<IScorerFactory>()))
                 .AddSingleton(sp => GetDebugJsonSerializerSettings(sp.GetRequiredService<IScorerFactory>()))
                 .AddSingleton(sp => new FilesystemDataProvider(sp.GetRequiredService<IFilesystem>(), _scratchDir, sp.GetRequiredService<JsonSerializerSettings>()))
                 .AddSingleton<IPullRequestCacheManager>(sp => sp.GetRequiredService<FilesystemDataProvider>())
-                .AddSingleton<IAnalysisManager>(sp => sp.GetRequiredService<FilesystemDataProvider>())
+                // Do this so that we *can* modify our Markdown pipeline later on if we need to.
+                .AddSingleton(new MarkdownPipelineBuilder().Build())
+                .AddSingleton<IHistoricalAnalysisManager>(sp => sp.GetRequiredService<FilesystemDataProvider>())
                 // CommentScorers
                 .AddSingleton<UrlScorer>()
                 .AddSingleton<CodeFenceScorer>()
@@ -125,7 +183,7 @@ namespace RepoMan.Runner
             
             // FUTURE: Consider implementing an UpgradeAsync method that can do one-time data transformations/updates on cached data
 
-            var repos = configuration.GetSection("WatchedRepositories").Get<List<WatchedRepository>>();
+            var repos = configuration.GetSection("WatchedRepoConfig:Repos").Get<List<WatchedRepository>>();
             var repoManagers = repos
                 .Select(r => serviceProvider.GetRequiredService<IRepoManagerFactory>().GetManagerAsync(r, refreshFromUpstream: false))
                 .ToList();
@@ -137,7 +195,7 @@ namespace RepoMan.Runner
                     repoManager,
                     serviceProvider.GetRequiredService<IPullRequestAnalyzer>(),
                     serviceProvider.GetRequiredService<IRepositoryAnalyzer>(),
-                    serviceProvider.GetRequiredService<IAnalysisManager>(),
+                    serviceProvider.GetRequiredService<IHistoricalAnalysisManager>(),
                     serviceProvider.GetRequiredService<IClock>(),
                     GetLogger<RepoWorker>()))
                 .ToList();
@@ -155,14 +213,14 @@ namespace RepoMan.Runner
         {
             var path = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
 
-            const int netCoreNestingLevel = 5;
+            const int netCoreNestingLevel = 4;
 
             for (var i = 0; i < netCoreNestingLevel; i++)
             {
                 path = Directory.GetParent(path).FullName;
             }
 
-            return Path.Combine(path, "scratch");
+            return Path.Combine(path, "data");
         }
         
         private static ILogger<T> GetLogger<T>()
@@ -235,11 +293,11 @@ namespace RepoMan.Runner
             _logger.LogInformation($"Daemon stopped in {stopwatch.ElapsedMilliseconds:N0}ms");
         }
         
-        private static IScorerFactory GetKnownScorers(IApprovalAnalyzer approvalAnalyzer, IWordCounter wc)
+        private static IScorerFactory GetKnownScorers(IApprovalAnalyzer approvalAnalyzer, IWordCounter wc, MarkdownPipeline mdPipeline)
         {
             var scorers = GetDerivedTypes<Scorer>(Assembly.GetAssembly(typeof(Scorer)));
             var scorerInstances = scorers
-                .Select(s => CreateInstance(s, approvalAnalyzer, wc))
+                .Select(s => CreateInstance(s, approvalAnalyzer, wc, mdPipeline))
                 .Cast<Scorer>()
                 .ToDictionary(s => s.Attribute, StringComparer.OrdinalIgnoreCase);
             
@@ -254,7 +312,7 @@ namespace RepoMan.Runner
                 .Where(t => t != derivedType && derivedType.IsAssignableFrom(t) && !t.IsAbstract);
         }
         
-        private static object CreateInstance(Type s, IApprovalAnalyzer approvalAnalyzer, IWordCounter wc)
+        private static object CreateInstance(Type s, IApprovalAnalyzer approvalAnalyzer, IWordCounter wc, MarkdownPipeline mdPipeline)
         {
             if (s == typeof(ApprovalScorer))
             {
@@ -271,6 +329,16 @@ namespace RepoMan.Runner
                 return Activator.CreateInstance(typeof(WordCountScorer), wc);
             }
             
+            if (s == typeof(CodeFenceScorer))
+            {
+                return Activator.CreateInstance(typeof(CodeFenceScorer), mdPipeline);
+            }
+
+            if (s == typeof(CodeFragmentScorer))
+            {
+                return Activator.CreateInstance(typeof(CodeFragmentScorer), mdPipeline);
+            }
+
             return Activator.CreateInstance(s);
         }
     }
